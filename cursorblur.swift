@@ -129,7 +129,7 @@ enum Trail {
     /// The end tangents are extrapolated from the samples themselves (quadratic), so
     /// the segment leading to the head bends like the path before it without waiting
     /// for a future sample: no added latency.
-    static func smooth(_ raw: [CGPoint], step: CGFloat = 1.5) -> [CGPoint] {
+    static func smooth(_ raw: [CGPoint], step: CGFloat = 1.5, dropLeading: Int = 0) -> [CGPoint] {
         var q: [CGPoint] = []
         for p in raw where q.last.map({ hypot(p.x - $0.x, p.y - $0.y) >= 0.25 }) ?? true { q.append(p) }
         if let last = raw.last, let ql = q.last, ql != last { q[q.count - 1] = last }   // keep the exact head
@@ -142,9 +142,10 @@ enum Trail {
         }
         func knot(_ a: CGPoint, _ b: CGPoint) -> CGFloat { max(1e-3, sqrt(hypot(b.x - a.x, b.y - a.y))) }
 
-        var out = [q[0]]
+        let skip = min(dropLeading, q.count - 2)
+        var out = [q[skip]]
         let n = q.count
-        for i in 0..<(n - 1) {
+        for i in skip..<(n - 1) {
             let p1 = q[i], p2 = q[i + 1]
             // Phantom neighbours past the ends: quadratic extrapolation keeps the curvature.
             let p0 = i > 0 ? q[i - 1]
@@ -173,7 +174,7 @@ enum Trail {
         var cum: [CGFloat] = [0]
         for (a, b) in zip(path, path.dropFirst()) { cum.append(cum.last! + hypot(b.x - a.x, b.y - a.y)) }
         let total = cum.last!
-        let lo = CGFloat(minDistance), hi = lo + 16
+        let lo = CGFloat(minDistance), hi = lo + fadeRange
         let u = min(1, max(0, (total - lo) / (hi - lo)))
         let fade = u * u * (3 - 2 * u)
         guard total >= 0.5, fade > 0 else { if includeHead { stamp(head, 1) }; return }
@@ -195,6 +196,19 @@ enum Trail {
             stamp(CGPoint(x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k), base * ((1 - bias) + bias * f))
         }
         if includeHead && fade < 1 { stamp(head, 1 - fade) }
+    }
+    /// Path length (pt) over which the trail fades in above the movement threshold.
+    /// Short, so medium-speed moves are already blurred instead of strobing as
+    /// separate cursors frame after frame.
+    static var fadeRange: CGFloat = 6
+
+    /// Head bias for the current speed (pt per frame). The bias brightens the newest
+    /// part of the trail, which looks right on slow moves but, on very fast ones, puts
+    /// one bright tip per frame along the path: the eye sees a dashed line. Above
+    /// ~15 pt/frame it eases off, reaching a uniform trail at ~45 pt/frame.
+    static func effectiveHeadBias(_ bias: Double, speed: CGFloat) -> Double {
+        let u = min(1, max(0, (speed - 15) / 30))
+        return bias * Double(1 - u * u * (3 - 2 * u))
     }
     /// Hard cap on copies per frame segment, to bound GPU work on extreme flicks.
     static let maxCopies = 128
@@ -275,20 +289,36 @@ enum Trail {
 enum PathSampler {
     struct Sample { var p: CGPoint; var t: TimeInterval }
 
+    struct Path {
+        var points: [CGPoint]   // context samples first, then the trail itself
+        var leading: Int        // how many leading points are context, not trail
+        var trail: ArraySlice<CGPoint> { points[leading...] }
+    }
+
     /// Samples inside [start, now], preceded by the position exactly at `start`.
     /// Bounded by time, not by count: if ticks stall, the trail cannot reach back
     /// to where the pointer was before the stall.
-    static func path(_ all: [Sample], start: TimeInterval, now: TimeInterval) -> [CGPoint] {
-        guard let last = all.last else { return [] }
+    /// `context`: up to this many earlier samples (no older than one stall-free frame
+    /// spacing each) are prepended, so the spline can bend the oldest part of the
+    /// trail too; they are not drawn.
+    static func path(_ all: [Sample], start: TimeInterval, now: TimeInterval, context: Int = 0) -> Path {
+        guard let last = all.last else { return Path(points: [], leading: 0) }
         var out: [CGPoint] = []
+        var lead: [CGPoint] = []
         if let i = all.lastIndex(where: { $0.t < start }), i + 1 < all.count {
             let a = all[i], b = all[i + 1]
             let k = CGFloat((start - a.t) / max(1e-6, b.t - a.t))
             out.append(CGPoint(x: a.p.x + (b.p.x - a.p.x) * k, y: a.p.y + (b.p.y - a.p.y) * k))
+            // Context only from regular frame spacing, never across a stall.
+            let spacing = max(1e-6, (now - start) / max(1, Double(all.filter { $0.t >= start }.count)))
+            var j = i, prevT = start
+            while lead.count < context && j >= 0 && prevT - all[j].t <= 3 * spacing {
+                lead.insert(all[j].p, at: 0); prevT = all[j].t; j -= 1
+            }
         }
         out += all.filter { $0.t >= start && $0.t <= now }.map(\.p)
         if out.last != last.p { out.append(last.p) }
-        return out
+        return Path(points: lead + out, leading: lead.count)
     }
 
     /// Checks used by `CURSORBLUR_SELFTEST`.
@@ -300,12 +330,212 @@ enum PathSampler {
         // Cursor moving right 10 pt per frame; trail of 2 frames.
         let samples = (0...4).map { Sample(p: CGPoint(x: 500 + 10 * CGFloat($0), y: 300), t: Double($0) * dt) }
         let now = 4 * dt
-        check("trail spans exactly 2 frames (20 pt)", abs(length(path(samples, start: now - 2 * dt, now: now)) - 20) < 0.5)
+        check("trail spans exactly 2 frames (20 pt)", abs(length(path(samples, start: now - 2 * dt, now: now).points) - 20) < 0.5)
+        let ctx = path(samples, start: now - 2 * dt, now: now, context: 2)
+        check("context samples are added but excluded from the trail", ctx.leading == 2 && abs(length(Array(ctx.trail)) - 20) < 0.5)
         // Ticks stalled for 0.4 s (e.g. during a system animation) while the pointer moved far.
         let stalled = [Sample(p: CGPoint(x: 20, y: 900), t: 0), Sample(p: CGPoint(x: 800, y: 300), t: 0.4)]
         check("after a stall the trail does not reach back to the old position",
-              length(path(stalled, start: 0.4 - 2 * dt, now: 0.4)) < 70)
+              length(path(stalled, start: 0.4 - 2 * dt, now: 0.4).points) < 70)
+        check("no context taken across a stall", path(stalled, start: 0.4 - 2 * dt, now: 0.4, context: 2).leading == 0)
+        check("head bias eases off only at high speed",
+              Trail.effectiveHeadBias(0.56, speed: 10) == 0.56 && Trail.effectiveHeadBias(0.56, speed: 60) == 0)
         return ok
+    }
+}
+
+// MARK: - Debug: parameter sweeps (CURSORBLUR_RENDER_SWEEP=<dir>)
+
+/// Renders trails for grids of motions and settings, as one frame and as the average of
+/// several consecutive frames (roughly what the eye integrates), using the app's renderer.
+enum Sweep {
+    enum Motion { case line(CGFloat), circle(Double, CGFloat) }   // pt/frame | turns/s, radius
+    struct Cell {
+        var motion: Motion; var frames = 2; var density = 11; var strength = 0.99
+        var bias = 0.56; var threshold = 10.0; var exposure = 1
+        // defaults = current app; set them back to compare with v0.1.3
+        var context = true          // spline also uses 2 samples before the trail
+        var adaptiveBias = true     // head bias fades to 0 at high speed
+        var fadeRange: CGFloat = 6
+        var adaptiveTrail = false   // trail length (frames) shrinks at high speed
+    }
+
+    static let cursor = CursorSnapshot.of(.arrow)
+    static let scale: CGFloat = 2
+
+    /// Pointer position at time t (seconds), in cell coordinates before fitting.
+    static func position(_ m: Motion, _ t: Double) -> CGPoint {
+        switch m {
+        case .line(let v): return CGPoint(x: v * CGFloat(t * Timing.hz), y: 0)
+        case .circle(let turns, let r):
+            let a = 2 * .pi * turns * t
+            return CGPoint(x: r * CGFloat(cos(a)), y: r * CGFloat(sin(a)))
+        }
+    }
+
+    /// RGBA premultiplied pixels of one cell for one displayed frame.
+    static func frame(_ c: Cell, at t: Double, size: CGSize, fit: CGAffineTransform) -> [Float] {
+        let w = Int(size.width * scale), h = Int(size.height * scale)
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.scaleBy(x: scale, y: scale)
+        // speed in screen pt per frame, from the last frame
+        let v = hypot(position(c.motion, t).x - position(c.motion, t - 1 / Timing.hz).x,
+                      position(c.motion, t).y - position(c.motion, t - 1 / Timing.hz).y)
+        func ramp(_ x: CGFloat, _ a: CGFloat, _ b: CGFloat) -> CGFloat {
+            let u = min(1, max(0, (x - a) / (b - a))); return u * u * (3 - 2 * u)
+        }
+        var frames = c.frames
+        if c.adaptiveTrail { frames = max(1, Int((CGFloat(c.frames) - CGFloat(c.frames - 1) * ramp(v, 20, 60)).rounded())) }
+        let extra = c.context ? 2 : 0
+        let samples = (0...(frames + extra)).map { position(c.motion, t - Double(frames + extra - $0) / Timing.hz).applying(fit) }
+        let inWindow = Array(samples.suffix(frames + 1))
+        var length: CGFloat = 0
+        for (a, b) in zip(inWindow, inWindow.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
+        // threshold is in screen points; the fit may scale the scene, so compare unscaled
+        let moving = length / max(0.01, fit.a) >= CGFloat(c.threshold)
+        let bias = c.adaptiveBias ? Trail.effectiveHeadBias(c.bias, speed: v) : c.bias
+        Trail.mode = .spline
+        Trail.fadeRange = c.fadeRange * fit.a
+        Trail.draw(in: ctx, points: moving ? Trail.smooth(samples, dropLeading: extra) : [samples.last!], cursor: cursor,
+                   samples: c.density, strength: c.strength, headBias: bias, includeHead: true,
+                   minDistance: c.threshold * Double(fit.a), frames: frames)
+        Trail.fadeRange = 6
+        return buf.map(Float.init)
+    }
+
+    static func drawCell(_ c: Cell, in sheet: CGContext, rect: CGRect) {
+        // Fit the whole motion (exposure + trail) inside the cell.
+        let tNow = 0.37
+        let tFirst = tNow - Double(c.exposure - 1 + c.frames) / Timing.hz
+        let pts = stride(from: tFirst, through: tNow, by: 0.25 / Timing.hz).map { position(c.motion, $0) }
+        let minX = pts.map(\.x).min()!, maxX = pts.map(\.x).max()!, minY = pts.map(\.y).min()!, maxY = pts.map(\.y).max()!
+        let pad: CGFloat = 26
+        let k = min(1, (rect.width - 2 * pad) / max(1, maxX - minX), (rect.height - 2 * pad) / max(1, maxY - minY))
+        let fit = CGAffineTransform(translationX: rect.width / 2 - k * (minX + maxX) / 2,
+                                    y: rect.height / 2 - k * (minY + maxY) / 2 + 8).scaledBy(x: k, y: k)
+        var acc = [Float](repeating: 0, count: Int(rect.width * scale) * Int(rect.height * scale) * 4)
+        for f in 0..<c.exposure {
+            let px = frame(c, at: tNow - Double(c.exposure - 1 - f) / Timing.hz, size: rect.size, fit: fit)
+            for i in 0..<acc.count { acc[i] += px[i] }
+        }
+        let n = Float(c.exposure)
+        var out = acc.map { UInt8(min(255, ($0 / n).rounded())) }
+        let w = Int(rect.width * scale), h = Int(rect.height * scale)
+        let img = CGContext(data: &out, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!
+        sheet.draw(img, in: rect)
+        if k < 0.999 {
+            NSAttributedString(string: String(format: "×%.2f", k), attributes: [
+                .font: NSFont.systemFont(ofSize: 9), .foregroundColor: NSColor(white: 1, alpha: 0.4)])
+                .draw(at: NSPoint(x: rect.maxX - 34, y: rect.minY + 4))
+        }
+    }
+
+    static func sheet(_ title: String, rows: [String], cols: [String], cells: [[Cell]],
+                      cell: CGSize, to path: String) {
+        let labelW: CGFloat = 110, header: CGFloat = 52
+        let W = labelW + cell.width * CGFloat(cols.count), H = header + cell.height * CGFloat(rows.count)
+        let ctx = CGContext(data: nil, width: Int(W * scale), height: Int(H * scale), bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.setFillColor(CGColor(red: 0.16, green: 0.18, blue: 0.25, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        let a: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 11, weight: .medium),
+                                                .foregroundColor: NSColor(white: 1, alpha: 0.75)]
+        let t: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                                                .foregroundColor: NSColor(white: 1, alpha: 0.9)]
+        NSAttributedString(string: title, attributes: t).draw(at: NSPoint(x: 12, y: H - 22))
+        for (i, c) in cols.enumerated() {
+            NSAttributedString(string: c, attributes: a).draw(in: NSRect(x: labelW + cell.width * CGFloat(i) + 8, y: H - header + 2, width: cell.width - 12, height: 28))
+        }
+        ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.08)); ctx.setLineWidth(0.5)
+        for (r, label) in rows.enumerated() {
+            let y = H - header - cell.height * CGFloat(r + 1)
+            NSAttributedString(string: label, attributes: a).draw(in: NSRect(x: 10, y: y + cell.height / 2 - 22, width: labelW - 14, height: 48))
+            for (col, c) in cells[r].enumerated() {
+                let rect = CGRect(x: labelW + cell.width * CGFloat(col), y: y, width: cell.width, height: cell.height)
+                drawCell(c, in: ctx, rect: rect)
+                ctx.stroke(rect)
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        try? NSBitmapImageRep(cgImage: ctx.makeImage()!).representation(using: .png, properties: [:])?
+            .write(to: URL(fileURLWithPath: path))
+    }
+
+    static func renderAll(to dir: String) {
+        let hz = Timing.hz
+        func pps(_ v: CGFloat) -> String { "\(Int(v)) pt/frame\n\(Int(v * CGFloat(hz))) pt/s" }
+
+        // 1. Straight line: speed × trail length, one frame vs 6-frame average
+        let speeds: [CGFloat] = [10, 25, 50, 100]
+        let trails = [1, 2, 4]
+        var cols: [String] = []
+        for f in trails { cols += ["trail \(f) fr\n1 frame", "trail \(f) fr\navg 6 frames"] }
+        sheet("Straight line · speed × trail length (density 11, strength 0.99, head bias 56%)",
+              rows: speeds.map(pps), cols: cols,
+              cells: speeds.map { v in trails.flatMap { f in [Cell(motion: .line(v), frames: f),
+                                                              Cell(motion: .line(v), frames: f, exposure: 6)] } },
+              cell: CGSize(width: 190, height: 110), to: dir + "/1-line-speed-trail.png")
+
+        // 2. Straight line at 50 pt/frame, 6-frame average: head bias × density
+        let biases = [0.0, 0.56, 1.0], densities = [4, 11, 48]
+        sheet("Straight line · 50 pt/frame (6000 pt/s), trail 2 fr, average of 6 frames · head bias × density",
+              rows: biases.map { "head bias\n\(Int($0 * 100))%" }, cols: densities.map { "density \($0)" },
+              cells: biases.map { b in densities.map { d in Cell(motion: .line(50), density: d, bias: b, exposure: 6) } },
+              cell: CGSize(width: 300, height: 110), to: dir + "/2-line-bias-density.png")
+
+        // 4. Variants, perceived (average of 6 frames)
+        let base = Cell(motion: .line(25), exposure: 6)
+        let variants: [(String, (inout Cell) -> Void)] = [
+            ("A · v0.1.3", { $0.context = false; $0.fadeRange = 16; $0.adaptiveBias = false }),
+            ("B · + spline uses\nsamples before trail", { $0.fadeRange = 16; $0.adaptiveBias = false }),
+            ("C · B + shorter\nfade-in (6 pt)", { $0.adaptiveBias = false }),
+            ("D · C + head bias\n→ 0 at high speed (v0.1.4)", { _ in }),
+            ("E · D + trail 2→1 fr\nat high speed", { $0.adaptiveTrail = true }),
+        ]
+        let motions: [(String, Motion)] = [
+            ("circle 2 turns/s\n7 pt/frame", .circle(2, 70)), ("circle 4 turns/s\n15 pt/frame", .circle(4, 70)),
+            ("circle 8 turns/s\n29 pt/frame", .circle(8, 70)), ("line 50 pt/frame\n6000 pt/s", .line(50)),
+            ("line 100 pt/frame\n12000 pt/s", .line(100)),
+        ]
+        for (name, exposure, file) in [("average of 6 frames (≈ what the eye integrates)", 6, "4-variants-avg.png"),
+                                       ("single frame", 1, "5-variants-frame.png")] {
+            sheet("Variants · trail 2 fr, density 11, head bias 56%, threshold 10 pt · " + name,
+                  rows: motions.map(\.0), cols: variants.map(\.0),
+                  cells: motions.map { m in variants.map { v in
+                      var c = base; c.motion = m.1; c.exposure = exposure; v.1(&c); return c } },
+                  cell: CGSize(width: 200, height: 170), to: dir + "/" + file)
+        }
+
+        // 3. Circles (r = 70 pt): speed × trail length
+        let turns = [2.0, 4.0, 8.0]
+        var ccols: [String] = []
+        for f in trails { ccols += ["trail \(f) fr\n1 frame", "trail \(f) fr\navg 6 frames"] }
+        sheet("Circle r = 70 pt · speed × trail length",
+              rows: turns.map { "\(Int($0)) turns/s\n\(Int(2 * .pi * 70 * $0)) pt/s\n\(Int(360 * $0 / hz))°/frame" }, cols: ccols,
+              cells: turns.map { n in trails.flatMap { f in [Cell(motion: .circle(n, 70), frames: f),
+                                                              Cell(motion: .circle(n, 70), frames: f, exposure: 6)] } },
+              cell: CGSize(width: 190, height: 190), to: dir + "/3-circle-speed-trail.png")
+    }
+}
+
+/// Version info from the app bundle (set by build.sh from the VERSION file).
+enum AppInfo {
+    static let repo = URL(string: "https://github.com/cpaulin94/cursorblur")!
+    static var version: String? { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String }
+    static var build: String? { Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String }
+    static var versionLine: String {
+        guard let v = version else { return "cursorblur (development build)" }
+        return "cursorblur \(v)" + (build.map { " (build \($0))" } ?? "")
+    }
+    static var releaseURL: URL {
+        guard let v = version else { return repo.appendingPathComponent("releases") }
+        return repo.appendingPathComponent("releases/tag/v\(v)")
     }
 }
 
@@ -334,9 +564,13 @@ final class BlurView: NSView {
     /// `global`: positions from oldest to newest, in global coordinates.
     private var frames = 1
 
-    func update(points global: [CGPoint], frames: Int, moving: Bool, hide: Bool, cursor: CursorSnapshot) {
+    private var headBias = 0.0
+
+    func update(points global: [CGPoint], frames: Int, moving: Bool, hide: Bool, headBias: Double,
+                cursor: CursorSnapshot) {
         pts = global.map { CGPoint(x: $0.x - screenOrigin.x, y: $0.y - screenOrigin.y) }
         self.frames = frames
+        self.headBias = headBias
         self.moving = moving
         self.hide = hide
         self.cursor = cursor
@@ -361,7 +595,7 @@ final class BlurView: NSView {
         let s = Settings.shared
         // Without "hide real cursor" the head is the real cursor: never draw over it.
         Trail.draw(in: ctx, points: moving ? pts : [head], cursor: cursor,
-                   samples: s.samples, strength: s.strength, headBias: s.headBias,
+                   samples: s.samples, strength: s.strength, headBias: headBias,
                    includeHead: hide, minDistance: s.minDistance, frames: frames)
     }
 }
@@ -682,7 +916,7 @@ final class PreviewRow: NSView {
         simTime = t
         let s = Settings.shared
         history.append(position(t))
-        let maxCount = max(1, s.frames) + 1
+        let maxCount = max(1, s.frames) + 1 + 2       // + 2 context samples for the spline
         if history.count > maxCount { history.removeFirst(history.count - maxCount) }
         needsDisplay = true
     }
@@ -696,14 +930,18 @@ final class PreviewRow: NSView {
         bg.stroke()
         guard let ctx = NSGraphicsContext.current?.cgContext, let head = history.last else { return }
         let s = Settings.shared
+        let window = history.suffix(max(1, s.frames) + 1)
+        let leading = history.count - window.count
         var length: CGFloat = 0
-        for (a, b) in zip(history, history.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
+        for (a, b) in zip(window, window.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
+        let speed = history.count >= 2 ? hypot(head.x - history[history.count - 2].x, head.y - history[history.count - 2].y) : 0
         let moving = s.enabled && length >= CGFloat(s.minDistance)
         ctx.saveGState()
         ctx.clip(to: area.insetBy(dx: 1, dy: 1))
         let hide = s.enabled && s.hideCursor
-        Trail.draw(in: ctx, points: moving ? Trail.smooth(history) : [head], cursor: cursor,
-                   samples: s.samples, strength: s.strength, headBias: s.headBias, includeHead: hide,
+        Trail.draw(in: ctx, points: moving ? Trail.smooth(history, dropLeading: leading) : [head], cursor: cursor,
+                   samples: s.samples, strength: s.strength,
+                   headBias: Trail.effectiveHeadBias(s.headBias, speed: speed), includeHead: hide,
                    minDistance: s.minDistance, frames: max(1, s.frames))
         if !hide {                                   // stand-in for the real, sharp cursor
             Trail.draw(in: ctx, points: [head], cursor: cursor,
@@ -788,6 +1026,9 @@ final class Controller: NSObject, NSMenuDelegate {
         if ProcessInfo.processInfo.environment["CURSORBLUR_SELFTEST"] != nil {
             exit(PathSampler.selfTest() ? 0 : 1)
         }
+        if let dir = ProcessInfo.processInfo.environment["CURSORBLUR_RENDER_SWEEP"] {
+            Sweep.renderAll(to: dir); exit(0)
+        }
         if let path = ProcessInfo.processInfo.environment["CURSORBLUR_RENDER_TRAILS"] {
             renderTrailComparison(to: path); exit(0)
         }
@@ -838,21 +1079,30 @@ final class Controller: NSObject, NSMenuDelegate {
 
     /// The path covered during the "shutter" (the last `frames` display frames), oldest
     /// first, ending exactly at the current pointer position.
-    private func shutterPath(frames: Int, head: CGPoint) -> [CGPoint] {
+    private func shutterPath(frames: Int, head: CGPoint) -> PathSampler.Path {
         let now = ProcessInfo.processInfo.systemUptime
         samples.append(.init(p: head, t: now))
         if let cut = samples.firstIndex(where: { $0.t >= now - 0.25 }), cut > 0 { samples.removeFirst(cut) }
-        let path = PathSampler.path(samples, start: now - Double(frames) / Timing.hz, now: now)
-        return path.isEmpty ? [head] : path
+        let path = PathSampler.path(samples, start: now - Double(frames) / Timing.hz, now: now, context: 2)
+        return path.points.isEmpty ? .init(points: [head], leading: 0) : path
+    }
+
+    /// Pointer speed over the last frame, in pt per display frame.
+    private var speedPerFrame: CGFloat {
+        guard samples.count >= 2 else { return 0 }
+        let a = samples[samples.count - 2], b = samples[samples.count - 1]
+        let frames = max(1e-3, (b.t - a.t) * Timing.hz)
+        return hypot(b.p.x - a.p.x, b.p.y - a.p.y) / CGFloat(frames)
     }
 
     @objc private func tick(_ link: CADisplayLink) {
         let s = Settings.shared
         let head = NSEvent.mouseLocation
 
-        let samples = shutterPath(frames: max(1, s.frames), head: head)
+        let shutter = shutterPath(frames: max(1, s.frames), head: head)
+        let trail = shutter.trail
         var length: CGFloat = 0
-        for (a, b) in zip(samples, samples.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
+        for (a, b) in zip(trail, trail.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
         let moving = s.enabled && length >= CGFloat(s.minDistance)
         let hide = s.enabled && s.hideCursor
         tickCount &+= 1
@@ -867,8 +1117,11 @@ final class Controller: NSObject, NSMenuDelegate {
         // The drawn cursor *is* the cursor in hide mode: refresh its shape every frame.
         if hide || tickCount % 3 == 0 { cursor = CursorSnapshot.current() }
         if hide && tickCount % 15 == 0 { reassertIfShown() }
-        let path = moving ? Trail.smooth(samples) : samples
-        for v in views { v.update(points: path, frames: max(1, s.frames), moving: moving, hide: hide, cursor: cursor) }
+        let path = moving ? Trail.smooth(shutter.points, dropLeading: shutter.leading) : Array(trail)
+        let bias = Trail.effectiveHeadBias(s.headBias, speed: speedPerFrame)
+        for v in views {
+            v.update(points: path, frames: max(1, s.frames), moving: moving, hide: hide, headBias: bias, cursor: cursor)
+        }
     }
 
     private func hideNow() { hideSystemCursor(); hideCount += 1 }
@@ -960,6 +1213,13 @@ final class Controller: NSObject, NSMenuDelegate {
         quit.target = NSApp
         menu.addItem(quit)
 
+        menu.addItem(.separator())
+        let version = NSMenuItem(title: AppInfo.versionLine, action: #selector(openReleaseNotes), keyEquivalent: "")
+        version.target = self
+        if #available(macOS 14.4, *) { version.subtitle = "Release notes on GitHub" }
+        version.toolTip = AppInfo.releaseURL.absoluteString
+        menu.addItem(version)
+
         item.menu = menu
         statusItem = item
     }
@@ -1001,6 +1261,8 @@ final class Controller: NSObject, NSMenuDelegate {
         mi.view = v
         return mi
     }
+
+    @objc private func openReleaseNotes() { NSWorkspace.shared.open(AppInfo.releaseURL) }
 
     @objc private func toggleLogin() {
         let svc = SMAppService.mainApp
@@ -1073,8 +1335,8 @@ final class Controller: NSObject, NSMenuDelegate {
     /// frame with straight lines; the current renderer draws a spline through them.
     private func renderTrailComparison(to path: String) {
         let s = Settings.shared
-        let cases: [(turns: Double, frames: Int)] = [(3, s.frames), (6, s.frames), (6, 4)]
-        let cols = ["v0.1.1: straight segments", "v0.1.3: spline, same samples"]
+        let cases: [(turns: Double, frames: Int)] = [(3, s.frames), (6, s.frames), (6, 1)]
+        let cols = ["v0.1.1: straight segments", "v0.1.4: spline, same samples"]
         let scale: CGFloat = 2, cell: CGFloat = 230, labelW: CGFloat = 100, header: CGFloat = 34
         let W = Int((labelW + cell * 2) * scale), H = Int((cell * CGFloat(cases.count) + header) * scale)
         let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
@@ -1109,10 +1371,11 @@ final class Controller: NSObject, NSMenuDelegate {
                 for f in 0..<perTurn {
                     let theta = omega * Double(f) / hz
                     let frameSamples = (0...cs.frames).map { pos(theta - omega * Double(cs.frames - $0) / hz) }
+                    let withContext = (0...(cs.frames + 2)).map { pos(theta - omega * Double(cs.frames + 2 - $0) / hz) }
                     let pts: [CGPoint]
                     switch col {
                     case 0: Trail.mode = .adaptive; pts = frameSamples
-                    default: Trail.mode = .spline; pts = Trail.smooth(frameSamples)
+                    default: Trail.mode = .spline; pts = Trail.smooth(withContext, dropLeading: 2)
                     }
                     ctx.saveGState()
                     ctx.setAlpha(0.55)

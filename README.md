@@ -15,7 +15,7 @@ A single-file AppKit app (`cursorblur.swift`, no Xcode project) that hides the r
    xattr -dr com.apple.quarantine /Applications/cursorblur.app && open /Applications/cursorblur.app
    ```
 
-3. Use the **◐** icon in the menu bar for settings, **Launch at login** and Quit.
+3. Use the **◐** icon in the menu bar for settings, **Launch at login** and Quit. The version is at the bottom of the menu; click it for that release's notes.
 
 Universal app (Apple silicon and Intel), macOS 14 or later.
 
@@ -62,8 +62,8 @@ slider, and how much latency each one adds.
 | Strength | Opacity of the trail | 0 ms |
 | Trail length | How many past frames are smeared (1 frame = 8.3 ms at 120 Hz) | 0 ms. The trail covers past motion; the pointer itself is not delayed |
 | Density | Spacing of the copies along the path (11 ≈ one every 1.5 pt): fast moves get more copies, slow ones fewer, so the trail stays smooth without turning muddy | 0 ms |
-| Head bias | Fades the trail toward its tail | 0 ms |
-| Movement threshold | Below this the cursor stays sharp; above it the trail fades in gradually | 0 ms |
+| Head bias | Fades the trail toward its tail; eases off on very fast moves so the trail stays continuous | 0 ms |
+| Movement threshold | Below this the cursor stays sharp; above it the trail fades in over a few points | 0 ms |
 | Hide real cursor | Shows only the cursor drawn by cursorblur | **1–2 frames** (≈ 8–17 ms at 120 Hz, 17–33 ms at 60 Hz) |
 | Launch at login | Starts cursorblur automatically (app bundle only) | — |
 

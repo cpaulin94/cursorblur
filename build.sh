@@ -11,8 +11,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Version: $VERSION if set, else the VERSION file (single source of truth), else the last tag.
+VERSION="${VERSION:-$(cat VERSION 2>/dev/null || true)}"
 VERSION="${VERSION:-$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)}"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.0.0}"
 BUILD="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 APP="build/cursorblur.app"
 

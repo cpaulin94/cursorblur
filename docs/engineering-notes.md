@@ -1,6 +1,6 @@
 # Engineering notes
 
-How cursorblur got from a working prototype to v0.1.3: the issues found while using it
+How cursorblur got from a working prototype to v0.1.4: the issues found while using it
 every day, what caused them, and how each fix was verified.
 
 Most of these never showed up in a quick test. They appeared only in a packaged app,
@@ -9,6 +9,36 @@ at the edge of a control, or at one specific mouse speed.
 ---
 
 ## Rendering
+
+### Strobing at medium speeds, dashed lines on very fast moves · v0.1.4
+
+**Symptom.** Very fast moves still looked slightly broken, like a dashed line. At
+ordinary speeds the cursor sometimes showed as a row of separate arrows.
+
+**How it was investigated.** Before changing the renderer, trails were rendered offscreen
+for a grid of motions and settings (`CURSORBLUR_RENDER_SWEEP=<dir>`). Each case was shown
+as a single frame and as the average of 6 consecutive frames, which is roughly what
+the eye integrates on a 120 Hz display. Three causes showed up:
+
+1. **The trail switched on too late.** With the threshold at 10 pt and a 16 pt fade-in,
+   moves around 7 pt/frame (≈ 900 pt/s) were barely blurred. Frame after frame the eye
+   saw separate cursors.
+2. **One-frame trails were straight again.** The spline only had two points to work with.
+3. **One bright tip per frame.** *Head bias* makes the newest part of the trail the most
+   opaque. On very fast moves those bright tips land one frame apart along the path,
+   which reads as a dashed line.
+
+**Fix (variant D below).** The spline also uses the two samples before the trail, so it
+bends the whole trail; they are never drawn, and never taken across a stall. The fade-in
+above the threshold is now 6 pt instead of 16. Head bias eases off above 15 pt/frame and
+reaches a uniform trail at 45 pt/frame, so slow moves keep the shaded look.
+
+A speed-adaptive trail *length* was tested too (variant E: shorter at high speed). It
+made things worse: a trail shorter than the gap between frames leaves holes, and the tips
+stand out more. In pixels the trail already lengthens with speed, because it covers a
+fixed amount of time.
+
+![Variants A–E at five speeds, average of 6 frames](trail-variants.png)
 
 ### Fast circles drawn as polygons · v0.1.2, refined in v0.1.3
 
@@ -29,7 +59,7 @@ No latency is added.
 **Verified.** A one-turn long exposure: every frame of one turn, overlaid as the eye
 integrates them.
 
-![One-turn long exposure of fast circles: straight segments (left) and spline (right)](fast-circles.png)
+![One-turn long exposure of fast circles, including a one-frame trail: straight segments (left) and spline (right)](fast-circles.png)
 
 ### Long trail from the window button while minimizing · v0.1.3
 
@@ -177,5 +207,6 @@ why hiding the real cursor is the default.
 - `CURSORBLUR_SELFTEST=1`: runs the trail-path self-tests and exits.
 - `CURSORBLUR_RENDER_MENU=out.png`: renders the menu rows offscreen.
 - `CURSORBLUR_RENDER_TRAILS=out.png`: renders the fast-circle long-exposure comparison.
+- `CURSORBLUR_RENDER_SWEEP=<dir>`: renders grids of trails across speeds, trail lengths, head bias, density and variants.
 - `./build.sh release`: universal binary, Info.plist, signing (ad-hoc or Developer ID),
   optional notarization, zip and checksum.
