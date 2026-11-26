@@ -10,35 +10,42 @@ at the edge of a control, or at one specific mouse speed.
 
 ## Rendering
 
-### Strobing at medium speeds, dashed lines on very fast moves · v0.1.4
+### Trails that looked broken on fast moves · v0.1.4
 
-**Symptom.** Very fast moves still looked slightly broken, like a dashed line. At
-ordinary speeds the cursor sometimes showed as a row of separate arrows.
+**Symptom.** On fast moves the trail still looked broken, as if made of separate lines
+with gaps in its density, more so the faster the mouse went.
 
-**How it was investigated.** Before changing the renderer, trails were rendered offscreen
-for a grid of motions and settings (`CURSORBLUR_RENDER_SWEEP=<dir>`). Each case was shown
-as a single frame and as the average of 6 consecutive frames, which is roughly what
-the eye integrates on a 120 Hz display. Three causes showed up:
+**How it was investigated.** Trails were rendered offscreen for straight lines, circles,
+ellipses and figure-8s at increasing speeds (`CURSORBLUR_RENDER_SWEEP=<dir>`), as single
+frames, as averages of consecutive frames (roughly what the eye integrates at 120 Hz),
+and as pixel-level crops at true Retina resolution.
 
-1. **The trail switched on too late.** With the threshold at 10 pt and a 16 pt fade-in,
-   moves around 7 pt/frame (≈ 900 pt/s) were barely blurred. Frame after frame the eye
-   saw separate cursors.
-2. **One-frame trails were straight again.** The spline only had two points to work with.
-3. **One bright tip per frame.** *Head bias* makes the newest part of the trail the most
-   opaque. On very fast moves those bright tips land one frame apart along the path,
-   which reads as a dashed line.
+A first round of fixes changed the fade-in above the threshold and eased *Head bias* at
+high speed. In hands-on use it felt worse, and the scaled-down sheets didn't show why.
+The pixel-level crops did: the trail was a **comb**. Copies sat 1.5 pt (3 pixels) apart,
+and each copy's dark outline drew its own line, so the smear was made of stripes and the
+gaps between them. The faster the move, the longer the comb.
 
-**Fix (variant D below).** The spline also uses the two samples before the trail, so it
-bends the whole trail; they are never drawn, and never taken across a stall. The fade-in
-above the threshold is now 6 pt instead of 16. Head bias eases off above 15 pt/frame and
-reaches a uniform trail at 45 pt/frame, so slow moves keep the shaded look.
+**Fix.** Each copy is drawn pre-blurred along the direction of motion by one copy spacing
+(a Core Image motion blur, cached per cursor image and per 1 of 32 directions).
+Neighbouring copies blend into a continuous gradient at any speed and on any curve. The
+spline also uses the two samples before the trail, so even a one-frame trail bends.
+The first-round changes were reverted.
 
-A speed-adaptive trail *length* was tested too (variant E: shorter at high speed). It
-made things worse: a trail shorter than the gap between frames leaves holes, and the tips
-stand out more. In pixels the trail already lengthens with speed, because it covers a
-fixed amount of time.
+| Option | Cost per frame (80 pt trail) | Result |
+|---|---|---|
+| v0.1.3: copy every 1.5 pt | 1.04 ms | comb |
+| copies 3× denser | 3.08 ms | smooth |
+| copies 6× denser | 6.22 ms | smooth |
+| **pre-blurred copies** | **1.35 ms** | **smooth** |
 
-![Variants A–E at five speeds, average of 6 frames](trail-variants.png)
+Measured with `CURSORBLUR_BENCH=1`. The budget at 120 Hz is 8.3 ms per frame.
+
+Also tested and not adopted: opacity per unit length forced to be independent of speed.
+Above ~20 pt/frame it is already nearly constant, thanks to the cap on how far opacity
+thins out. Below that, forcing it only made the cursor fainter.
+
+![Pixel-level crops, single frame: v0.1.3, 3× and 6× denser copies, pre-blurred copies](trail-pixels.png)
 
 ### Fast circles drawn as polygons · v0.1.2, refined in v0.1.3
 
@@ -207,6 +214,7 @@ why hiding the real cursor is the default.
 - `CURSORBLUR_SELFTEST=1`: runs the trail-path self-tests and exits.
 - `CURSORBLUR_RENDER_MENU=out.png`: renders the menu rows offscreen.
 - `CURSORBLUR_RENDER_TRAILS=out.png`: renders the fast-circle long-exposure comparison.
-- `CURSORBLUR_RENDER_SWEEP=<dir>`: renders grids of trails across speeds, trail lengths, head bias, density and variants.
+- `CURSORBLUR_RENDER_SWEEP=<dir>`: renders grids of trails (lines, circles, ellipses, figure-8s) across speeds and settings, including pixel-level crops.
+- `CURSORBLUR_BENCH=1`: times the trail renderer per frame for each candidate.
 - `./build.sh release`: universal binary, Info.plist, signing (ad-hoc or Developer ID),
   optional notarization, zip and checksum.
