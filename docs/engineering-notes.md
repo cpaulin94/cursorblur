@@ -10,7 +10,46 @@ at the edge of a control, or at one specific mouse speed.
 
 ## Rendering
 
-### Trails that looked broken on fast moves · v0.1.4
+### Hitches, gaps and kinks seen in a slow-motion video · v0.1.4
+
+**Symptom.** In a slow-motion phone video of the screen, the trail still broke into
+pieces, turned corners like a polygon, and the cursor hitched now and then, worse when
+the Mac was busy.
+
+**What the video showed.** Frame by frame, each display frame drew a short, nearly
+straight dark segment, and its direction changed from one frame to the next. Between
+some frames the trail didn't cover the distance the cursor had moved, and the segment
+length varied from frame to frame: the app wasn't producing frames at an even pace.
+
+**Measured.** Per-frame timing was added to the debug log: frame gaps, late frames,
+work per frame, split by stage. While the cursor moved:
+
+| | v0.1.3 | after fix |
+|---|---|---|
+| work per frame (avg) | 1.4–4 ms | 0.02 ms |
+| drawing spikes | up to 20 ms | < 0.1 ms |
+| late frames, normal use | ~1 per second | 0 |
+| late frames, all CPU cores busy | gaps up to 30 ms | 0 |
+
+**Causes and fixes.**
+- **Blurred sprites built inside the frame.** Core Image took 8–20 ms whenever the cursor
+  changed shape (arrow ↔ text cursor) or moved in a new direction. All 32 directions are
+  now built at once on a background queue the first time a shape appears. Until they're
+  ready, frames draw plain copies instead of waiting.
+- **Reading the system cursor on the main thread.** `NSCursor.currentSystem` is a
+  window-server round trip: about 0.5 ms normally, over 10 ms when the Mac is busy. It now
+  runs on a background queue, and each frame uses the latest shape available. Screen
+  refresh rate and backing scale are cached instead of being queried every frame.
+- **Late frames left holes.** The trail covered a fixed time window, so after a late
+  frame it no longer reached back to where the previous one ended. It is now the path
+  through the last N samples, so consecutive frames always join up. Up to two dropped
+  frames are bridged; after a longer stall the trail restarts instead of drawing a
+  made-up streak.
+
+**Verified.** Self-tests cover a dropped frame (no gap) and a long stall (no streak).
+The timings above come from the installed app.
+
+
 
 **Symptom.** On fast moves the trail still looked broken, as if made of separate lines
 with gaps in its density, more so the faster the mouse went.
@@ -210,7 +249,7 @@ why hiding the real cursor is the default.
 
 ## Tooling
 
-- `CURSORBLUR_DEBUG=1`: logs the render rate once a second.
+- `CURSORBLUR_DEBUG=1`: logs, once a second, frame rate, late frames, longest gap, and work per frame by stage.
 - `CURSORBLUR_SELFTEST=1`: runs the trail-path self-tests and exits.
 - `CURSORBLUR_RENDER_MENU=out.png`: renders the menu rows offscreen.
 - `CURSORBLUR_RENDER_TRAILS=out.png`: renders the fast-circle long-exposure comparison.

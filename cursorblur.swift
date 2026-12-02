@@ -88,10 +88,12 @@ struct CursorSnapshot {
     var image: CGImage?
     var size: CGSize = .zero
     var hotSpot: CGPoint = .zero
+    /// Content hash (pixels, size, hot spot): identifies the cursor shape in caches.
+    var id = 0
 
     static func of(_ c: NSCursor) -> CursorSnapshot {
         let size = c.image.size
-        let scale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
+        let scale = Timing.backingScale
         guard size.width > 0, size.height > 0,
               let cg = CGContext(data: nil, width: Int((size.width * scale).rounded(.up)),
                                  height: Int((size.height * scale).rounded(.up)),
@@ -104,19 +106,22 @@ struct CursorSnapshot {
         NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
         c.image.draw(in: NSRect(origin: .zero, size: size))
         NSGraphicsContext.restoreGraphicsState()
-        return CursorSnapshot(image: cg.makeImage(), size: size, hotSpot: c.hotSpot)
+        var snap = CursorSnapshot(image: cg.makeImage(), size: size, hotSpot: c.hotSpot)
+        snap.id = snap.signature
+        return snap
     }
 
     /// The current cursor. When its pixels are unchanged the previous snapshot is
     /// returned as is, so caches keyed on the image (blurred sprites) stay valid.
     static func current() -> CursorSnapshot {
+        currentLock.lock(); defer { currentLock.unlock() }
         let fresh = of(NSCursor.currentSystem ?? .arrow)
-        let sig = fresh.signature
-        if let last = lastSnapshot, last.signature == sig { return last.snapshot }
-        lastSnapshot = (sig, fresh)
+        if let last = lastSnapshot, last.id == fresh.id { return last }
+        lastSnapshot = fresh
         return fresh
     }
-    private static var lastSnapshot: (signature: Int, snapshot: CursorSnapshot)?
+    private static var lastSnapshot: CursorSnapshot?
+    private static let currentLock = NSLock()
 
     /// Hash of the pixels, size and hot spot.
     var signature: Int {
@@ -242,19 +247,57 @@ enum Trail {
     static var uniformDensity = false
 
     private static var spriteStamp: ((CGPoint, CGFloat, CGFloat, CGFloat) -> Void)?
-    private struct SpriteKey: Hashable { let image: ObjectIdentifier; let gap: Int; let bucket: Int }
-    private static var sprites: [SpriteKey: (image: CGImage, pad: CGFloat)] = [:]
+    typealias Sprite = (image: CGImage, pad: CGFloat)
+    private struct SpriteKey: Hashable { let cursor: Int; let gap: Int; let bucket: Int }
+    private struct GroupKey: Hashable { let cursor: Int; let gap: Int }
+    private static var sprites: [SpriteKey: Sprite] = [:]
+    private static var pending: Set<GroupKey> = []
+    private static let spriteLock = NSLock()
+    private static let spriteQueue = DispatchQueue(label: "cursorblur.sprites", qos: .userInitiated)
     private static let ciContext = CIContext(options: [.cacheIntermediates: false])
     static let angleBuckets = 32                                   // over 180°
+    /// Offscreen renders generate sprites synchronously; the live app never waits.
+    static var spritesSync = false
 
-    /// The cursor blurred along `angle` by roughly `gap` points, cached per bucket.
-    private static func sprite(_ c: CursorSnapshot, angle: CGFloat, gap: CGFloat) -> (image: CGImage, pad: CGFloat)? {
+    /// The cursor blurred along `angle` by roughly `gap` points. Sprites are built on
+    /// a background queue, all 32 directions at once, the first time a cursor shape is
+    /// seen; until they're ready this returns nil and the caller draws a plain copy,
+    /// so a frame never waits for Core Image.
+    private static func sprite(_ c: CursorSnapshot, angle: CGFloat, gap: CGFloat) -> Sprite? {
         guard let img = c.image else { return nil }
         var a = angle.truncatingRemainder(dividingBy: .pi); if a < 0 { a += .pi }
         let bucket = Int((a / .pi * CGFloat(angleBuckets)).rounded()) % angleBuckets
-        let key = SpriteKey(image: ObjectIdentifier(img), gap: Int((gap * 20).rounded()), bucket: bucket)
-        if let s = sprites[key] { return s }
-        let scale = CGFloat(img.width) / max(1, c.size.width)        // pixels per point
+        let g = Int((gap * 20).rounded())
+        let key = SpriteKey(cursor: c.id, gap: g, bucket: bucket)
+        spriteLock.lock()
+        if let s = sprites[key] { spriteLock.unlock(); return s }
+        let group = GroupKey(cursor: c.id, gap: g)
+        let start = !pending.contains(group)
+        if start { pending.insert(group) }
+        spriteLock.unlock()
+        let size = c.size
+        func build() {
+            var made: [SpriteKey: Sprite] = [:]
+            for b in 0..<angleBuckets {
+                if let s = makeSprite(img, size: size, bucket: b, gap: gap) { made[SpriteKey(cursor: c.id, gap: g, bucket: b)] = s }
+            }
+            spriteLock.lock()
+            if sprites.count > 32 * 24 { sprites.removeAll() }
+            sprites.merge(made) { $1 }
+            pending.remove(group)
+            spriteLock.unlock()
+        }
+        if spritesSync {
+            if start { build() }
+            spriteLock.lock(); defer { spriteLock.unlock() }
+            return sprites[key]
+        }
+        if start { spriteQueue.async(execute: build) }
+        return nil
+    }
+
+    private static func makeSprite(_ img: CGImage, size: CGSize, bucket: Int, gap: CGFloat) -> Sprite? {
+        let scale = CGFloat(img.width) / max(1, size.width)          // pixels per point
         let f = CIFilter.motionBlur()
         f.inputImage = CIImage(cgImage: img)
         f.radius = Float(gap * scale * 0.75)
@@ -263,10 +306,7 @@ enum Trail {
         let padPx = (gap * scale * 0.75).rounded(.up) + 2
         let ext = CGRect(x: -padPx, y: -padPx, width: CGFloat(img.width) + 2 * padPx, height: CGFloat(img.height) + 2 * padPx)
         guard let cg = ciContext.createCGImage(out, from: ext) else { return nil }
-        if sprites.count > 4096 { sprites.removeAll() }
-        let entry = (cg, padPx / scale)
-        sprites[key] = entry
-        return entry
+        return (cg, padPx / scale)
     }
 
     /// Path length (pt) over which the trail fades in above the movement threshold.
@@ -399,6 +439,40 @@ enum PathSampler {
         return Path(points: lead + out, leading: lead.count)
     }
 
+    /// The trail for this frame: the path through the last `frames` + 1 samples, so
+    /// it always starts where the trail `frames` frames ago ended its newest part, and
+    /// consecutive frames join up even when a frame is late or dropped. Samples older
+    /// than `maxAge` are cut (interpolated), so a long stall can't draw a streak.
+    static func contiguous(_ all: [Sample], frames: Int, now: TimeInterval, maxAge: TimeInterval,
+                           context: Int = 0) -> Path {
+        guard let last = all.last else { return Path(points: [], leading: 0) }
+        let firstIdx = max(0, all.count - 1 - frames)
+        let oldest = now - maxAge
+        var out: [CGPoint] = []
+        var lead: [CGPoint] = []
+        var startIdx = firstIdx
+        if all[firstIdx].t < oldest {
+            // Cut at `oldest`: interpolate between the samples around it.
+            guard let j = all.firstIndex(where: { $0.t >= oldest }) else { return Path(points: [last.p], leading: 0) }
+            // Interpolate only across a normal gap; after a stall the motion in between is
+            // unknown, so the trail restarts at the first sample after it.
+            if j > 0, all[j].t - all[j - 1].t <= maxAge {
+                let a = all[j - 1], b = all[j]
+                let k = CGFloat((oldest - a.t) / max(1e-6, b.t - a.t))
+                out.append(CGPoint(x: a.p.x + (b.p.x - a.p.x) * k, y: a.p.y + (b.p.y - a.p.y) * k))
+            }
+            startIdx = j
+        } else {
+            // Context for the spline: earlier samples, only if they're regularly spaced.
+            var j = firstIdx - 1, prevT = all[firstIdx].t
+            while lead.count < context && j >= 0 && prevT - all[j].t <= maxAge / Double(max(1, frames)) {
+                lead.insert(all[j].p, at: 0); prevT = all[j].t; j -= 1
+            }
+        }
+        out += all[startIdx...].map(\.p)
+        return Path(points: lead + out, leading: lead.count)
+    }
+
     /// Checks used by `CURSORBLUR_SELFTEST`.
     static func selfTest() -> Bool {
         var ok = true
@@ -416,6 +490,13 @@ enum PathSampler {
         check("after a stall the trail does not reach back to the old position",
               length(path(stalled, start: 0.4 - 2 * dt, now: 0.4).points) < 70)
         check("no context taken across a stall", path(stalled, start: 0.4 - 2 * dt, now: 0.4, context: 2).leading == 0)
+        // A dropped frame: samples every frame except one missing. The trail of the frame
+        // after the gap must still reach back 2 samples, bridging the gap.
+        let dropped = [0, 1, 2, 4, 5].map { Sample(p: CGPoint(x: 10 * CGFloat($0), y: 0), t: Double($0) * dt) }
+        let bridged = contiguous(dropped, frames: 2, now: 5 * dt, maxAge: 4 * dt)
+        check("a dropped frame leaves no gap (trail starts at the sample 2 frames back)", bridged.points.first == CGPoint(x: 20, y: 0))
+        let cut = contiguous(stalled, frames: 2, now: 0.4, maxAge: 4 * dt)
+        check("a long stall is cut to the maximum age", length(cut.points) < 70)
         check("head bias eases off only at high speed",
               Trail.effectiveHeadBias(0.56, speed: 10) == 0.56 && Trail.effectiveHeadBias(0.56, speed: 60) == 0)
         return ok
@@ -578,6 +659,7 @@ enum Sweep {
 
     /// Time to draw one frame of an 80 pt trail (40 pt/frame, 2 frames) at 2× scale.
     static func bench() {
+        Trail.spritesSync = true
         let ctx = CGContext(data: nil, width: 800, height: 400, bitsPerComponent: 8, bytesPerRow: 0,
                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         ctx.scaleBy(x: 2, y: 2)
@@ -596,6 +678,7 @@ enum Sweep {
     }
 
     static func renderAll(to dir: String) {
+        Trail.spritesSync = true
         let hz = Timing.hz
         func pps(_ v: CGFloat) -> String { "\(Int(v)) pt/frame\n\(Int(v * CGFloat(hz))) pt/s" }
 
@@ -718,9 +801,46 @@ enum AppInfo {
     }
 }
 
+/// Per-second frame-timing statistics for CURSORBLUR_DEBUG.
+enum Stats {
+    static let enabled = ProcessInfo.processInfo.environment["CURSORBLUR_DEBUG"] != nil
+    static var lastTick: CFTimeInterval = 0
+    static var maxInterval: CFTimeInterval = 0
+    static var late = 0
+    static var tickWork: [Double] = []
+    static var drawWork: [Double] = []
+    static var snapshotWork: [Double] = []
+    static var parts: [String: [Double]] = [:]
+    static func time<T>(_ name: String, _ f: () -> T) -> T {
+        guard enabled else { return f() }
+        let t0 = CACurrentMediaTime(); let v = f()
+        parts[name, default: []].append((CACurrentMediaTime() - t0) * 1000)
+        return v
+    }
+    static func line(fps: Int) -> String {
+        func ms(_ a: [Double]) -> String {
+            guard !a.isEmpty else { return "-" }
+            return String(format: "avg %.2f / max %.2f ms", a.reduce(0, +) / Double(a.count), a.max()!)
+        }
+        let out = String(format: "%d fps, %d late frames, longest gap %.1f ms · tick %@ · draw %@ · cursor snapshot %@",
+                         fps, late, maxInterval * 1000, ms(tickWork), ms(drawWork), ms(snapshotWork))
+        let detail = parts.keys.sorted().map { k in
+            let a = parts[k]!; return String(format: "%@ %.2f/%.2f", k, a.reduce(0, +) / Double(a.count), a.max()!)
+        }.joined(separator: ", ")
+        maxInterval = 0; late = 0; tickWork = []; drawWork = []; snapshotWork = []; parts = [:]
+        return out + " · " + detail
+    }
+}
+
 /// Display timing used for the latency figures shown in the menu.
 enum Timing {
-    static var hz: Double { Double(NSScreen.main?.maximumFramesPerSecond ?? 60) }
+    /// Cached: NSScreen queries go to the window server. Refreshed when screens change.
+    private(set) static var hz: Double = Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
+    private(set) static var backingScale: CGFloat = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
+    static func refresh() {
+        hz = Double(NSScreen.main?.maximumFramesPerSecond ?? 60)
+        backingScale = NSScreen.screens.map(\.backingScaleFactor).max() ?? 2
+    }
     static var frameMs: Double { 1000 / hz }
     static func ms(_ v: Double) -> String {
         v < 10 ? String(format: "%.1f", v) : String(format: "%.0f", v)
@@ -768,6 +888,8 @@ final class BlurView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        let t0 = CACurrentMediaTime()
+        defer { if Stats.enabled { Stats.drawWork.append((CACurrentMediaTime() - t0) * 1000) } }
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(dirtyRect)
         guard let head = pts.last else { return }
@@ -1185,6 +1307,30 @@ final class Controller: NSObject, NSMenuDelegate {
     private var hideCount = 0   // CGDisplayHideCursor è a conteggio: teniamo traccia delle chiamate
     private var signalSources: [DispatchSourceSignal] = []
     private var cursor = CursorSnapshot.current()
+    // The cursor shape is read on a background queue: under load the window server can
+    // take >10 ms to answer, and the frame must not wait for it.
+    private lazy var latestCursor = cursor
+    private let cursorLock = NSLock()
+    private var cursorInFlight = false
+    private let cursorQueue = DispatchQueue(label: "cursorblur.cursor", qos: .userInteractive)
+
+    private func refreshCursorInBackground() {
+        cursorLock.lock()
+        if cursorInFlight { cursorLock.unlock(); return }
+        cursorInFlight = true
+        cursorLock.unlock()
+        cursorQueue.async { [weak self] in
+            let t0 = CACurrentMediaTime()
+            let snap = CursorSnapshot.current()
+            let ms = (CACurrentMediaTime() - t0) * 1000
+            DispatchQueue.main.async { if Stats.enabled { Stats.snapshotWork.append(ms) } }
+            guard let self else { return }
+            self.cursorLock.lock()
+            self.latestCursor = snap
+            self.cursorInFlight = false
+            self.cursorLock.unlock()
+        }
+    }
     private var tickCount = 0
     private var activity: NSObjectProtocol?
     private let debug = ProcessInfo.processInfo.environment["CURSORBLUR_DEBUG"] != nil
@@ -1225,6 +1371,7 @@ final class Controller: NSObject, NSMenuDelegate {
 
     // Finestre trasparenti, una per schermo
     private func buildWindows() {
+        Timing.refresh()
         link?.invalidate()
         windows.forEach { $0.orderOut(nil) }
         windows.removeAll(); views.removeAll()
@@ -1262,15 +1409,27 @@ final class Controller: NSObject, NSMenuDelegate {
         let now = ProcessInfo.processInfo.systemUptime
         samples.append(.init(p: head, t: now))
         if let cut = samples.firstIndex(where: { $0.t >= now - 0.25 }), cut > 0 { samples.removeFirst(cut) }
-        let path = PathSampler.path(samples, start: now - Double(frames) / Timing.hz, now: now, context: 2)
+        // Up to 2 dropped frames are bridged; longer stalls are cut.
+        let path = PathSampler.contiguous(samples, frames: frames, now: now,
+                                          maxAge: Double(frames + 2) / Timing.hz, context: 2)
         return path.points.isEmpty ? .init(points: [head], leading: 0) : path
     }
 
     @objc private func tick(_ link: CADisplayLink) {
+        let tickStart = CACurrentMediaTime()
+        defer { if debug { Stats.tickWork.append((CACurrentMediaTime() - tickStart) * 1000) } }
+        if debug {
+            if Stats.lastTick > 0 {
+                let gap = link.timestamp - Stats.lastTick
+                Stats.maxInterval = max(Stats.maxInterval, gap)
+                if gap > 1.5 / Timing.hz { Stats.late += 1 }
+            }
+            Stats.lastTick = link.timestamp
+        }
         let s = Settings.shared
-        let head = NSEvent.mouseLocation
+        let head = Stats.time("mouseLocation") { NSEvent.mouseLocation }
 
-        let shutter = shutterPath(frames: max(1, s.frames), head: head)
+        let shutter = Stats.time("shutter") { shutterPath(frames: max(1, s.frames), head: head) }
         let trail = shutter.trail
         var length: CGFloat = 0
         for (a, b) in zip(trail, trail.dropFirst()) { length += hypot(b.x - a.x, b.y - a.y) }
@@ -1281,17 +1440,22 @@ final class Controller: NSObject, NSMenuDelegate {
             debugFrames += 1
             let now = CACurrentMediaTime()
             if now - debugStart >= 1 {
-                NSLog("cursorblur: %d fps", debugFrames)
+                NSLog("cursorblur: %@", Stats.line(fps: debugFrames))
                 debugFrames = 0; debugStart = now
             }
         }
         // The drawn cursor *is* the cursor in hide mode: refresh its shape every frame.
-        if hide || tickCount % 3 == 0 { cursor = CursorSnapshot.current() }
-        if hide && tickCount % 15 == 0 { reassertIfShown() }
-        let path = moving ? Trail.smooth(shutter.points, dropLeading: shutter.leading) : Array(trail)
+        // The drawn cursor *is* the cursor in hide mode, so its shape is refreshed more
+        // often (every 2nd frame); the window-server round trip costs ~0.5 ms.
+        if tickCount % (hide ? 2 : 3) == 0 { refreshCursorInBackground() }
+        cursorLock.lock(); cursor = latestCursor; cursorLock.unlock()
+        if hide && tickCount % 15 == 0 { Stats.time("reassert") { reassertIfShown() } }
+        let path = Stats.time("smooth") { moving ? Trail.smooth(shutter.points, dropLeading: shutter.leading) : Array(trail) }
         let bias = s.headBias
-        for v in views {
-            v.update(points: path, frames: max(1, s.frames), moving: moving, hide: hide, headBias: bias, cursor: cursor)
+        Stats.time("update") {
+            for v in views {
+                v.update(points: path, frames: max(1, s.frames), moving: moving, hide: hide, headBias: bias, cursor: cursor)
+            }
         }
     }
 
@@ -1505,6 +1669,7 @@ final class Controller: NSObject, NSMenuDelegate {
     /// Debug aid: fast circles as a one-turn long exposure. v0.1.1 joins one sample per
     /// frame with straight lines; the current renderer draws a spline through them.
     private func renderTrailComparison(to path: String) {
+        Trail.spritesSync = true
         let s = Settings.shared
         let cases: [(turns: Double, frames: Int)] = [(3, s.frames), (6, s.frames), (6, 1)]
         let cols = ["v0.1.1: straight segments", "v0.1.4: spline, same samples"]
