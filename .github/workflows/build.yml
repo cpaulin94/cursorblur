@@ -1,0 +1,20 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Build universal app bundle (ad-hoc signed)
+        run: ./build.sh app
+      - name: Check bundle
+        run: |
+          lipo -info build/cursorblur.app/Contents/MacOS/cursorblur
+          plutil -lint build/cursorblur.app/Contents/Info.plist

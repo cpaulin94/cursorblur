@@ -1,6 +1,10 @@
 # cursorblur
 
 Real-time motion blur for the macOS mouse cursor — runs at your display's refresh rate (120 Hz on ProMotion).
+[![build](https://github.com/cpaulin94/cursorblur/actions/workflows/build.yml/badge.svg)](https://github.com/cpaulin94/cursorblur/actions/workflows/build.yml)
+[![release](https://img.shields.io/github/v/release/cpaulin94/cursorblur)](https://github.com/cpaulin94/cursorblur/releases/latest)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 
 <p align="center"><img src="docs/demo.gif" alt="cursorblur demo: the cursor leaves a motion-blurred trail as it moves" width="720"></p>
 
